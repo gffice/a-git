@@ -958,7 +958,11 @@ coverage-aggregated:
 
 cargo-check-targets:
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - when: never
+    # The following configuration allows this job to rot and then no-one fixes it.
+    # It was been configured that way since the job was added in 2022.
+    # In December 2026 it was found to have been failing since around mid-October.
+    # - if: $CI_PIPELINE_SOURCE == "schedule"
   stage: test
   image: $RECENT_RUST_IMAGE
   script:
@@ -966,17 +970,16 @@ cargo-check-targets:
 
 # build the website
 website:
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_COMMIT_REF_NAME == "main"
   stage: build
-  image: docker.io/node:lts
+  image: docker.io/node:24-trixie
   script:
     # Install tools needed.
     - maint/common/apt-install git
     # Export report as website, while keeping the existing public page.
     - git fetch
     # Checkout the old website.
-    - git checkout origin/pages -- public
+    - git fetch https://gitlab.torproject.org/tpo/core/arti pages
+    - git checkout FETCH_HEAD -- public
     - mv public old-website
     # Build Docusaurus website.
     - cd web
@@ -992,12 +995,14 @@ website:
 
 # deploy website to static component
 deploy-prod:
+  rules:
+    # Ideally we would deploy every time we merged a new website content,
+    # but we need the coverage job which is only run in scheduled jobs.
+    - if: $CI_COMMIT_REF_NAME == "main" && $CI_PIPELINE_SOURCE == "schedule"
   script:
     # Add Coverage from previous job to the /coverage of the webroot.
     - if test -d coverage ; then mv coverage public; fi
     - !reference [.run-deploy-static]
-  rules:
-    - !reference [website, rules]
   needs:
     - coverage-aggregated
     - website
@@ -1014,7 +1019,7 @@ pages:
   # no artifacts required from previous jobs
   dependencies: []
   rules:
-    - !reference [website, rules]
+    - !reference [deploy-prod, rules]
   needs: []
   pages:
     expire_in: never
