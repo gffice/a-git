@@ -92,7 +92,7 @@ THIS_VERSION=1.1.6
 Before we can finally release, we need to check a few things
 to make sure we aren't going to break our users.
 
-1. [ ] Make sure CI is passing.
+1. [ ] Make sure CI is passing (also check a [nightly build](https://gitlab.torproject.org/tpo/core/arti/-/pipelines?source=schedule&scope=all)).
 
 2. After making sure that the pipeline as a whole has passed,
    look at every part of the pipeline that "passed with warnings".
@@ -128,6 +128,7 @@ to make sure we aren't going to break our users.
    is necessarily significant.  See issue [#1983].)
 
 [#1983]: https://gitlab.torproject.org/tpo/core/arti/-/issues/1983
+[#2844]: https://gitlab.torproject.org/tpo/core/arti/-/issues/2844
 
 Note that you can do these steps _in parallel_ with "preparing for the
 release" below.
@@ -210,14 +211,14 @@ release?" above.
    even if there have been no changes.
    These can be identified with:
    ```
-   maint/list-crates --only-unstable --only-matching-regex='^(tor|arti)-'
+   maint/list-crates --only-unstable --only-matching-regex='^(tor|arti)-' | tee ../t.versions-unstable-set-minor
    ```
 
    For other crates, things are more complicated:
 
-   You can identify crates that have no changes using:
+   You can identify other crates that have changes using:
    ```
-   maint/list-crates --last-rev="arti-v$LAST_VERSION" --only-changed
+   maint/list-crates --last-rev="arti-v$LAST_VERSION" --only-changed | grep -vFxf ../t.versions-unstable-set-minor
    ```
 
    To see whether a crate has only non-functional changes,
@@ -392,6 +393,22 @@ before you continue!
    to add them as owners for the new crates.
 
 2. [ ] Write and publish a blog post.
+
+    Make an MR against <https://gitlab.torproject.org/tpo/web/blog>,
+    adding a `content/blog/arti_VERSION_released/contents.lr`.
+    You can use the previous one as a template.
+    Invite review, as appropriate.
+
+    When it's merged, you can see the rendered form here:
+    <https://tor-www@blog.staging.torproject.net/>
+
+    If it looks OK, go to the pipeline
+    <https://gitlab.torproject.org/tpo/web/blog/-/pipelines>
+    and using the "play" icon, manually run the `deploy-prod` job.
+
+    The post should appear here:
+    <https://blog.torproject.org/category/announcements/>
+    (but won't be on the front page of `blog.torpoject.org`.)
 
 3. [ ] Close issue(s) for security patches if directed by the meta-issue.
 

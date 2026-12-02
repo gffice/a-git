@@ -73,7 +73,7 @@ impl ExtendRequestHandler {
     /// [`DecryptingReactorInner::handle_event`](crate::circuit::reactor::decrypt::DecryptingReactorInner::handle_event)
     /// implementation for handling.
     pub(super) fn handle_extend2<R: Runtime>(
-        &mut self,
+        self,
         runtime: &R,
         early: bool,
         msg: UnparsedRelayMsg,
@@ -207,9 +207,12 @@ impl ExtendRequestHandler {
         //
         // There is some complexity here, see
         // https://gitlab.torproject.org/tpo/core/arti/-/merge_requests/3648#note_3340125
-        let response = createdreceiver
-            .await
-            .map_err(|_| internal!("channel disappeared?"))?;
+        let response = createdreceiver.await.map_err(|_| {
+            // This can happen under "normal" circumstances,
+            // if the outbound channel reactor shuts down abruptly
+            // (for example, if the peer closes the connection).
+            ReactorError::Shutdown
+        })?;
 
         trace!(
             circ_uniq_id = %unique_id,
