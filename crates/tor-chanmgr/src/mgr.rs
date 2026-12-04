@@ -20,9 +20,12 @@ use tracing::{instrument, trace};
 
 #[cfg(feature = "relay")]
 use {
-    safelog::Sensitive, std::net::SocketAddr, std::num::NonZero,
+    safelog::Sensitive,
+    std::net::SocketAddr,
+    std::num::NonZero,
     tor_async_utils::bw_pool::BandwidthPool,
-    tor_async_utils::global_rate_limit::GlobalRateLimitedConn, tor_proto::RelayChannelAuthMaterial,
+    tor_async_utils::global_rate_limit::{GlobalRateLimitedConn, IoObserver},
+    tor_proto::RelayChannelAuthMaterial,
 };
 
 mod select;
@@ -36,6 +39,13 @@ pub(crate) trait AbstractChannel: HasRelayIds {
     fn is_canonical(&self) -> bool;
     /// Return true if we think the peer considers this channel as canonical.
     fn is_canonical_to_peer(&self) -> bool;
+    /// Return true iff this is a client channel meaning only one side of the channel has
+    /// proved its identity.
+    ///
+    /// As a client/bridge, all channels are considered "client".
+    /// As a relay, unauthenticated channels as a responder are considered client.
+    /// Everything else is authenticated as the peer is another relay.
+    fn is_client(&self) -> bool;
     /// Return true iff the IP address of this channel's peer matches the given method.
     fn peer_matches_chan_method(&self, method: &ChannelMethod) -> bool;
     /// Return the amount of time that has passed since this channel became open.
@@ -71,6 +81,10 @@ pub(crate) trait AbstractChannel: HasRelayIds {
     ///
     /// [`Channel::engage_padding_activities`]: tor_proto::channel::Channel::engage_padding_activities
     fn engage_padding_activities(&self);
+
+    /// Shut down this channel, unless it has circuits using it.
+    #[cfg(feature = "relay")]
+    fn terminate_if_unused(&self);
 }
 
 /// Trait to describe how channels-like objects are created.
@@ -125,6 +139,9 @@ pub struct ChanMgrConfig {
     /// Bandwidth pools shared by all channels for global rate limiting.
     #[cfg(feature = "relay")]
     pub(crate) bw_pools: Option<ChannelBandwidthPools>,
+    /// Observer told about the bytes read and written by all channels.
+    #[cfg(feature = "relay")]
+    pub(crate) io_observer: Option<Arc<dyn IoObserver>>,
     /// Allow outgoing relay channels to all addresses, including local and private
     /// addresses.
     #[cfg(feature = "relay")]
@@ -143,6 +160,8 @@ impl ChanMgrConfig {
             my_addrs: Vec::new(),
             #[cfg(feature = "relay")]
             bw_pools: None,
+            #[cfg(feature = "relay")]
+            io_observer: None,
             #[cfg(feature = "relay")]
             allow_any_addrs: false,
         }
@@ -176,6 +195,13 @@ impl ChanMgrConfig {
     #[cfg(feature = "relay")]
     pub fn with_bandwidth_pools(mut self, read: BandwidthPool, write: BandwidthPool) -> Self {
         self.bw_pools = Some(ChannelBandwidthPools { read, write });
+        self
+    }
+
+    /// Set the observer told about the bytes read and written by all channels.
+    #[cfg(feature = "relay")]
+    pub fn with_io_observer(mut self, io_observer: Arc<dyn IoObserver>) -> Self {
+        self.io_observer = Some(io_observer);
         self
     }
 }
@@ -545,12 +571,6 @@ impl<CF: AbstractChannelFactory + Clone> AbstractChanMgr<CF> {
         self.channels.with_mut_builder(func);
     }
 
-    /// Remove every unusable entry from this channel manager.
-    #[cfg(test)]
-    pub(crate) fn remove_unusable_entries(&self) -> Result<()> {
-        self.channels.remove_unusable()
-    }
-
     /// Build a channel for an incoming stream. See
     /// [`ChanMgr::handle_incoming`](crate::ChanMgr::handle_incoming).
     #[cfg(feature = "relay")]
@@ -790,6 +810,13 @@ impl<CF: AbstractChannelFactory + Clone> AbstractChanMgr<CF> {
         self.channels.expire_channels()
     }
 
+    /// Like [`Self::expire_channels`] but terminate the expired channels instead of
+    /// removing them.
+    #[cfg(feature = "relay")]
+    pub(crate) fn expire_relay_channels(&self) -> Duration {
+        self.channels.expire_relay_channels()
+    }
+
     /// Test only: return the open usable channels with a given `ident`.
     #[cfg(test)]
     pub(crate) fn get_nowait<'a, T>(&self, ident: T) -> Vec<Arc<CF::Channel>>
@@ -886,6 +913,9 @@ mod test {
         fn is_canonical(&self) -> bool {
             true
         }
+        fn is_client(&self) -> bool {
+            true
+        }
         fn is_canonical_to_peer(&self) -> bool {
             unimplemented!()
         }
@@ -918,6 +948,8 @@ mod test {
             Ok(())
         }
         fn engage_padding_activities(&self) {}
+        #[cfg(feature = "relay")]
+        fn terminate_if_unused(&self) {}
     }
 
     impl HasRelayIds for FakeChannel {
@@ -1233,7 +1265,7 @@ mod test {
             assert_ne!(ch3, ch3_new);
             assert_eq!(ch3_new.mood, 'b');
 
-            mgr.remove_unusable_entries().unwrap();
+            mgr.expire_channels();
 
             assert!(!mgr.get_nowait(&u32_to_ed(3)).is_empty());
             assert!(!mgr.get_nowait(&u32_to_ed(4)).is_empty());

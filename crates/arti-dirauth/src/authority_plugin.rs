@@ -11,21 +11,25 @@ use anyhow::{Context as _, anyhow};
 use derive_deftly::{Deftly, define_derive_deftly};
 use digest::Digest as _;
 use educe::Educe;
+use itertools::Itertools as _;
+use paste::paste;
 
 use tor_checkable::TimeBound as _;
 use tor_dirauth::consensus;
-use tor_error::{Bug, ErrorReport as _, HasKind as _};
+use tor_error::{Bug, ErrorReport as _, HasKind as _, internal};
 use tor_llcrypto::d::Sha256;
 use tor_netdoc::{
-    doc::netstatus::ConsensusMethod,
+    derive_deftly_template_ItemValueParseable, derive_deftly_template_NetdocParseable,
+    doc::netstatus::{self, ConsensusMethod},
     doc::routerdesc::{RouterDesc, RouterDescUnverified},
     encode::{NetdocEncodable, encode_netdoc_unsigned},
-    parse2::{self, NetdocParseable},
-    types::{Base64Fingerprint, Ed25519Public, FixedB64, Iso8601TimeNoSp},
+    parse2::{self, NetdocParseable, NetdocParseableUnverified as _},
+    types::{Base64Fingerprint, Ed25519Public, Fingerprint, FixedB64, Iso8601TimeNoSp, Nickname},
 };
 
 #[macro_use]
 mod utils;
+mod compute_consensus;
 mod compute_mds;
 
 use utils::{CTorAnnotated, FilenameOrStdio, Writing};
@@ -41,6 +45,10 @@ Latest version:
 "
 )]
 struct CliArgs {
+    /// Log level, defaults to DEBUG
+    #[arg(long, default_value = "debug")]
+    log_level: tracing_subscriber::filter::LevelFilter,
+
     /// Operation verb and its arguments
     #[command(subcommand)]
     op: CliOperation,
@@ -75,6 +83,29 @@ enum CliOperation {
         meta_out: FilenameOrStdio,
     },
 
+    /// `compute-consensus`, "mode 3"
+    ComputeConsensus {
+        /// Trusted authority keys
+        #[arg(long)]
+        ids: FilenameOrStdio,
+
+        /// Votes
+        #[arg(long)]
+        votes: Vec<FilenameOrStdio>,
+
+        /// plain consensus out
+        #[arg(long)]
+        plain_out: FilenameOrStdio,
+
+        /// md consensus out
+        #[arg(long)]
+        md_out: FilenameOrStdio,
+
+        /// Nominal time (for verification), not passed by C Tor
+        #[arg(short = 't')]
+        nominal_time: Option<Iso8601TimeNoSp>,
+    },
+
     /// Print the specification to stdout, in markdown format
     //
     // This is to save us from having to document everything again here.
@@ -82,6 +113,14 @@ enum CliOperation {
     // Our help output has a link to the rendered version in gitlab
     // (`after_help` attribute on `CliArgs`)
     DumpSpec {},
+
+    /// Test a log message at each log level
+    //
+    // There is no automatically run test for this.  Doing it in `#[test]` is complicated.
+    // It would involve forking and re-invoking, because the tracing logging is a global.
+    // We'd also need to somehow capture ourselves what *actually* goes to stderr,
+    // bypassing #[test]'s stderr capturing arrangements.
+    TestLogging {},
 }
 
 /// Top-level error - program exits with this, or `Ok(())`
@@ -131,9 +170,49 @@ fn plugin_impl(args: CliArgs) -> Result<(), CliError> {
             meta_out.finish()?;
             Ok(())
         }
+        CliOperation::ComputeConsensus {
+            ids,
+            votes,
+            plain_out,
+            md_out,
+            nominal_time,
+        } => {
+            let votes: Vec<_> = votes.iter().map(|v| v.read_entire()).try_collect()?;
+            let votes: Vec<_> = votes.iter().map(|v| v.netdoc_parse2()).collect();
+            let outputs = compute_consensus::read_compute(
+                nominal_time.as_deref().copied().unwrap_or_else(|| {
+                    #[allow(clippy::disallowed_methods)] // we don't care about wasm here
+                    {
+                        SystemTime::now()
+                    }
+                }),
+                &ids.read_entire()?.netdoc_parse2(),
+                &votes,
+            )?;
+            macro_rules! output { { $flav:ident } => { paste! {
+                let mut out_file = [<$flav _out>].start_writing()?;
+                out_file.write_netdocs([&outputs.$flav])?;
+                out_file.finish()?;
+            } } }
+            output! { plain }
+            output! { md }
+            Ok(())
+        }
 
         CliOperation::DumpSpec {} => {
             print!("{}", include_str!("../authority-plugin.md"));
+            Ok(())
+        }
+
+        CliOperation::TestLogging {} => {
+            macro_rules! l { { $level:ident } => {
+                tracing::$level!("log message, level {}", stringify!($level));
+            } }
+            l!(trace);
+            l!(debug);
+            l!(info);
+            l!(warn);
+            l!(error);
             Ok(())
         }
     }
@@ -142,11 +221,41 @@ fn plugin_impl(args: CliArgs) -> Result<(), CliError> {
 /// Entrypoint for the Arti-in-C-Tor consensus method plugin
 pub fn plugin_main() {
     match (|| {
+        // Ideally the language would provide a way to do this, but it's unstable and in flux.
+        //  https://doc.rust-lang.org/nightly/unstable-book/compiler-flags/on-broken-pipe.html
+        //  https://github.com/rust-lang/rust/issues/97889#issuecomment-3982126714
+        //
+        // Testing this would be very complicated, but it's pretty trivial.
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+
         let args = <CliArgs as clap::Parser>::try_parse()
             .context("invalid arguments")
             .map_err(CliError::InvalidInputs)?;
 
-        // TODO DIRAUTH set up logging
+        {
+            use tracing_subscriber::{
+                self as ts,
+                layer::{Layer as _, SubscriberExt as _},
+                util::SubscriberInitExt as _,
+            };
+
+            ts::registry()
+                .with(
+                    ts::fmt::layer()
+                        .compact()
+                        .with_ansi(false)
+                        .with_target(false)
+                        .with_writer(std::io::stderr)
+                        .with_timer(ts::fmt::time::SystemTime)
+                        .with_filter(args.log_level),
+                )
+                .try_init()
+                .context("set up logging")
+                .map_err(CliError::OperationalError)?;
+        }
 
         plugin_impl(args)
     })() {

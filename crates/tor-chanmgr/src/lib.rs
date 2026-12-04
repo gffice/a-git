@@ -46,8 +46,12 @@
 #![allow(clippy::collapsible_if)] // See arti#2342
 #![deny(clippy::unused_async)]
 #![deny(clippy::string_slice)] // See arti#2571
-#![allow(recursion_depth_exceeding_limit)] // arti#2715, rust/issues/159228
 //! <!-- @@ end lint list maintained by maint/add_warning @@ -->
+
+#![cfg_attr(
+    not(all(feature = "full", feature = "experimental")),
+    allow(unused_imports)
+)]
 
 pub mod builder;
 mod config;
@@ -59,6 +63,7 @@ mod mgr;
 mod testing;
 pub mod transport;
 
+use derive_deftly::Deftly;
 use futures::StreamExt;
 use futures::select_biased;
 use std::result::Result as StdResult;
@@ -112,6 +117,8 @@ use tor_rtcompat::scheduler::{TaskHandle, TaskSchedule};
 /// certain amount of time. (Currently this interval is chosen randomly from
 /// between 180-270 seconds, but this is an implementation detail that may change
 /// in the future.)
+#[derive(Deftly)]
+#[derive_deftly(tor_basic_utils::EnsureAlwaysSendSync)]
 pub struct ChanMgr<R: Runtime> {
     /// Internal channel manager object that does the actual work.
     ///
@@ -246,6 +253,7 @@ impl<R: Runtime> ChanMgr<R> {
                 let builder = if let Some(auth_material) = &config.auth_material {
                     builder::ChanBuilder::new_relay(runtime.clone(), transport, auth_material.clone(), config.my_addrs, None)?
                         .with_bandwidth_pools(config.bw_pools)
+                        .with_io_observer(config.io_observer)
                         .allow_any_addrs(config.allow_any_addrs)
                 } else {
                     // Yes, clients can have the "relay" feature enabled (unit tests).
@@ -373,6 +381,18 @@ impl<R: Runtime> ChanMgr<R> {
     /// Return the duration from now until next channel expires.
     pub fn expire_channels(&self) -> Duration {
         self.mgr.expire_channels()
+    }
+
+    /// Like [`Self::expire_channels`] but terminate the expired channels instead of
+    /// removing them.
+    ///
+    /// A terminated channel is removed once closed. One that got a circuit in the
+    /// meantime is not terminated and thus stays in the list.
+    ///
+    /// Return the duration from now until next channel expires.
+    #[cfg(feature = "relay")]
+    pub fn expire_relay_channels(&self) -> Duration {
+        self.mgr.expire_relay_channels()
     }
 
     /// Notifies the chanmgr to be dormant like dormancy
@@ -566,29 +586,17 @@ impl<R: Runtime> ChanMgr<R> {
 impl<R: Runtime> ChannelProvider for ChanMgr<R> {
     type BuildSpec = OwnedChanTarget;
 
-    fn get_or_launch(
+    async fn get_or_launch(
         self: Arc<Self>,
         reactor_id: tor_proto::circuit::UniqId,
         target: Self::BuildSpec,
-        tx: tor_proto::relay::channel_provider::OutboundChanSender,
-    ) -> tor_proto::Result<()> {
-        use tor_error::into_internal;
-
+    ) -> tor_proto::Result<Arc<Channel>> {
         debug!("Get or launch channel to {target} for circuit reactor {reactor_id}");
 
-        let chanmgr = self.clone();
-        self.runtime
-            .spawn(async move {
-                let r = chanmgr
-                    .mgr
-                    .get_or_launch(target, ChannelUsage::UserTraffic)
-                    .await
-                    .map_err(|e| tor_proto::Error::ChanProto(e.to_string())); // Is it a ChanProto?
-                // Send back the channel.
-                tx.send(r.map(|(chan, _)| chan));
-            })
-            .map_err(into_internal!("Failed to launch channel provider task"))?;
-
-        Ok(())
+        self.mgr
+            .get_or_launch(target, ChannelUsage::UserTraffic)
+            .await
+            .map(|(chan, _)| chan)
+            .map_err(|e| tor_proto::Error::ChanProto(e.to_string())) // Is it a ChanProto?
     }
 }

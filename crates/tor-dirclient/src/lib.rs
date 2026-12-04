@@ -46,7 +46,6 @@
 #![allow(clippy::collapsible_if)] // See arti#2342
 #![deny(clippy::unused_async)]
 #![deny(clippy::string_slice)] // See arti#2571
-#![allow(recursion_depth_exceeding_limit)] // arti#2715, rust/issues/159228
 //! <!-- @@ end lint list maintained by maint/add_warning @@ -->
 
 // TODO probably remove this at some point - see tpo/core/arti#1060
@@ -578,6 +577,7 @@ where
 ///  -8e      32 MiB       8      370 MiB   33 MiB
 ///  -9e      64 MiB       8      674 MiB   65 MiB
 /// ```
+#[cfg(feature = "xz")]
 const LZMA_DICT_MEM_LIMIT: u64 = 1 << 24; // 16 MiB
 
 /// Helper: Return a boxed decoder object that wraps the stream  $s.
