@@ -252,8 +252,6 @@ impl<R: Runtime> ChanMgr<R> {
             if #[cfg(feature = "relay")] {
                 let builder = if let Some(auth_material) = &config.auth_material {
                     builder::ChanBuilder::new_relay(runtime.clone(), transport, auth_material.clone(), config.my_addrs, None)?
-                        .with_bandwidth_pools(config.bw_pools)
-                        .with_io_observer(config.io_observer)
                         .allow_any_addrs(config.allow_any_addrs)
                 } else {
                     // Yes, clients can have the "relay" feature enabled (unit tests).
@@ -274,7 +272,7 @@ impl<R: Runtime> ChanMgr<R> {
         if let Some(ref proxy) = config.cfg.outbound_proxy {
             if !proxy.is_loopback() {
                 tracing::warn!(
-                    proxy_addr = %proxy,
+                    proxy_addr = %proxy.without_credentials(),
                     "outbound_proxy is configured to a non-loopback address; \
                      this may expose Tor traffic to an untrusted intermediate"
                 );
